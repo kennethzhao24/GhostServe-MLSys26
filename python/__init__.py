@@ -19,5 +19,5 @@
 # SOFTWARE.
 
 """
-    GhostServe RDP benchmark helpers.
+    GhostServe SGLang launcher and monkey patch support.
 """

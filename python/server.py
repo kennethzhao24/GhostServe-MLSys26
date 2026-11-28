@@ -37,7 +37,7 @@ import requests
 
 def _stage_hook(tmpdir: str) -> str:
     source_dir = Path(__file__).parent / "hook"
-    for filename in ("sitecustomize.py", "rdp_kv_ops.cu"):
+    for filename in ("sitecustomize.py", "ghostserve_patch.py", "rdp_kv_ops.cu"):
         shutil.copy2(source_dir / filename, Path(tmpdir) / filename)
     return str(Path(tmpdir) / "sitecustomize.py")
 
@@ -50,28 +50,22 @@ def launch_sglang_server(
     chunk_size: int,
     port: int,
     host: str,
-    gpus: str,
+    gpus: Optional[str],
     python_bin: str,
     extra_args: Optional[List[str]],
+    dtype: str,
     kv_cache_dtype: str,
     download_dir: Optional[str],
     gather_kv: bool,
     prog_start_mono: float,
     metrics_file: str,
+    parity: str = "rdp",
 ) -> Tuple[subprocess.Popen, str]:
     env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = gpus
-    env.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
-
-    # Prefer NVLink/NVSwitch intra-node paths when present
-    env.setdefault("NCCL_P2P_LEVEL", "NVL")
-    # If you rely on NCCL-IB, remove/override this
-    env.setdefault("NCCL_IB_DISABLE", "1")
-
+    if gpus is not None:
+        env["CUDA_VISIBLE_DEVICES"] = gpus
     env["SGLANG_GATHER_KV_TO_GPU0"] = "1" if gather_kv else "0"
-    env.setdefault("SGLANG_SNAPSHOT_WEIGHTS", "0")
-    env.setdefault("SGLANG_SIMULATE_GPU01_FAIL", "0")
-    env.setdefault("RDP_STAR_BASE", "0")
+    env["GHOSTSERVE_PARITY"] = parity
 
     tmpdir = tempfile.mkdtemp(prefix="kvhook_rdp_")
     sc_path = _stage_hook(tmpdir)
@@ -92,8 +86,7 @@ def launch_sglang_server(
         "--model", model_id,
         "--tensor-parallel-size", str(tp),
         "--chunked-prefill-size", str(chunk_size),
-        "--enable-mixed-chunk",
-        "--dtype", "bfloat16",
+        "--dtype", dtype,
         "--kv-cache-dtype", kv_cache_dtype,
         "--host", host, "--port", str(port),
         "--trust-remote-code",
@@ -104,7 +97,7 @@ def launch_sglang_server(
         cmd.extend(extra_args)
 
     print("[info] Launching SGLang server:\n       " + " ".join(cmd))
-    print(f"[info] CUDA_VISIBLE_DEVICES={env['CUDA_VISIBLE_DEVICES']}")
+    print(f"[info] CUDA_VISIBLE_DEVICES={env.get('CUDA_VISIBLE_DEVICES', '<inherited>')}")
 
     proc = subprocess.Popen(
         cmd,
@@ -155,5 +148,3 @@ def terminate_process(proc: Optional[subprocess.Popen], grace_s: float = 10.0):
                 proc.kill()
         except Exception:
             pass
-
-

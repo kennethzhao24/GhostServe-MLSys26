@@ -65,11 +65,14 @@ def measure_ttft_batch(base_url: str, api_key: str, prompt: str,
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
         base = "hello "
-        base_ids = tok.encode(base, add_special_tokens=False)
-        rep = max(1, (input_tokens // max(1, len(base_ids))) + 1)
-        text = base * rep
-        ids = tok.encode(text, add_special_tokens=False)[:input_tokens]
-        prompt = tok.decode(ids)
+        # Repeats merge into fewer tokens than the base alone ("hello", " hello", ...),
+        # so grow the text until it encodes to at least input_tokens tokens.
+        rep = max(1, input_tokens)
+        ids = tok.encode(base * rep, add_special_tokens=False)
+        while len(ids) < input_tokens:
+            rep *= 2
+            ids = tok.encode(base * rep, add_special_tokens=False)
+        prompt = tok.decode(ids[:input_tokens])
 
     out: List[float] = [float("nan")] * batch_size
     gate = threading.Barrier(parties=batch_size)
