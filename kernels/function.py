@@ -1,5 +1,6 @@
-# Copyright (c) 2026 Kenneth Zhao
-
+# MIT License
+# Copyright (c) 2026 Youpeng (Kenneth) Zhao
+#
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
@@ -20,7 +21,7 @@
 
 
 import torch
-from utils import determine_shard_size, init_gf_tables
+from utils import determine_shard_size, init_gf_tables, time_cuda
 
 # ------------------------------ XOR Function ---------------------------------
 
@@ -62,23 +63,8 @@ def forward_xor_kv(xor_kernel, keys, values, num_data_shards, num_parity_shards)
     total_shards = num_data_shards + num_parity_shards
     shards_KV = torch.zeros((total_shards, shard_size), dtype=torch.uint8, device=device)
 
-    e_start = torch.cuda.Event(enable_timing=True)
-    e_end   = torch.cuda.Event(enable_timing=True)
-    
-    # warmup
-    torch.cuda.synchronize()
-    for _ in range(3):
-        xor_kernel.encode_xor(data_padded, shards_KV, int(num_data_shards), int(shard_size))
-    torch.cuda.synchronize()
-
-    # benchmark
-    torch.cuda.synchronize()
-    e_start.record()
-    for _ in range(10):
-        xor_kernel.encode_xor(data_padded, shards_KV, int(num_data_shards), int(shard_size))
-    e_end.record()
-    torch.cuda.synchronize()
-    encode_ms = e_start.elapsed_time(e_end)
+    encode_ms = time_cuda(lambda: xor_kernel.encode_xor(
+        data_padded, shards_KV, int(num_data_shards), int(shard_size)))
 
     return {
         "shards_KV": shards_KV,
@@ -87,7 +73,7 @@ def forward_xor_kv(xor_kernel, keys, values, num_data_shards, num_parity_shards)
         "shard_size": shard_size,
         "device": device,
         "shape_BHTD": (B, H, T, D),
-        "encode_ms": encode_ms / 10,
+        "encode_ms": encode_ms,
         "num_data_shards": num_data_shards,
         "num_parity_shards": num_parity_shards,
         "pad": pad,
@@ -126,28 +112,10 @@ def backwards_xor_kv(xor_kernel, pkg, missing_shards):
     if len(missing_shards) == 1:
         missing_idx_tensor = torch.tensor(missing_shards, dtype=torch.int32, device=device)
         recovered_missing = torch.empty((1, shard_size), dtype=torch.uint8, device=device)
-        r_start = torch.cuda.Event(enable_timing=True)
-        r_end = torch.cuda.Event(enable_timing=True)
-
-        # warmup
-        torch.cuda.synchronize()
-        for _ in range(3):
-            xor_kernel.reconstruct_xor(shards_KV, shards_KV, recovered_missing,
-            int(shard_size), int(num_data_shards), missing_idx_tensor
-            )
-        torch.cuda.synchronize()
-
-        # benchmark
-        torch.cuda.synchronize()
-        r_start.record()
-        for _ in range(10):
-            xor_kernel.reconstruct_xor(
-                shards_KV, shards_KV, recovered_missing,
-                int(shard_size), int(num_data_shards), missing_idx_tensor
-            )
-        r_end.record()
-        torch.cuda.synchronize()
-        r_ms = r_start.elapsed_time(r_end)
+        # The kernel never reads the missing shard, so repeated calls are idempotent.
+        r_ms = time_cuda(lambda: xor_kernel.reconstruct_xor(
+            shards_KV, shards_KV, recovered_missing,
+            int(shard_size), int(num_data_shards), missing_idx_tensor))
 
     # Flatten data region back to byte stream
     byte_region = shards_KV[:num_data_shards].contiguous().view(-1)
@@ -164,15 +132,14 @@ def backwards_xor_kv(xor_kernel, pkg, missing_shards):
     values_out = reconstructed_KV[T * n : 2 * T * n].view(B, H, T, D)
 
     return keys_out, values_out, {
-        "reconstruct_ms": r_ms / 10,
+        "reconstruct_ms": r_ms,
     }
 
 
 # ------------------------------ RDP Function ---------------------------------
 
-def forward_rdp_kv(rdp_kernel, keys, values, num_data_shards, num_parity_shards=2,
-                   star_base=0):
-    """Pack FP16 K/V and compute the two RDP parity shards."""
+def forward_rdp_kv(rdp_kernel, keys, values, num_data_shards, num_parity_shards=2):
+    """Pack FP16 K/V and compute the two RDP parity shards (row P, diagonal Q)."""
     if num_parity_shards != 2:
         raise ValueError("RDP requires exactly two parity shards.")
     if num_data_shards <= 0:
@@ -188,18 +155,14 @@ def forward_rdp_kv(rdp_kernel, keys, values, num_data_shards, num_parity_shards=
     n = B * H * D
     key_tn = keys.permute(2, 0, 1, 3).contiguous().view(T, n)
     value_tn = values.permute(2, 0, 1, 3).contiguous().view(T, n)
-    shard_size, pad_words = determine_shard_size(2 * T * n, num_data_shards)
+    # Each shard is a whole number of RDP stripes of stripe_rows words.
+    shard_size, pad_words = determine_shard_size(
+        2 * T * n, num_data_shards, multiple=rdp_kernel.stripe_rows(num_data_shards))
     shards = torch.zeros((num_data_shards + 2, shard_size),
                          dtype=torch.uint16, device=keys.device)
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    rdp_kernel.fused_backup_full_kv(
-        key_tn, value_tn, shards, num_data_shards, shard_size, T, n, star_base
-    )
-    end.record()
-    end.synchronize()
+    backup_ms = time_cuda(lambda: rdp_kernel.fused_backup_full_kv(
+        key_tn, value_tn, shards, num_data_shards, shard_size, T, n))
 
     return {
         "shards_KV": shards,
@@ -207,10 +170,9 @@ def forward_rdp_kv(rdp_kernel, keys, values, num_data_shards, num_parity_shards=
         "seq_len": T,
         "n": n,
         "num_data_shards": num_data_shards,
-        "star_base": star_base,
         "shape_BHTD": (B, H, T, D),
         "pad_words": pad_words,
-        "backup_ms": start.elapsed_time(end),
+        "backup_ms": backup_ms,
     }
 
 
@@ -233,19 +195,13 @@ def backwards_rdp_kv(rdp_kernel, pkg, missing_shards):
     first = missing[0] if missing else -1
     second = missing[1] if len(missing) == 2 else -1
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    rdp_kernel.fused_recovery_full_kv(
-        shards, packed_tn, nd, pkg["shard_size"], T, n, pkg["star_base"],
-        first, second
-    )
-    end.record()
-    end.synchronize()
+    # Recovery never reads the shards it rebuilds, so repeated calls are idempotent.
+    recover_ms = time_cuda(lambda: rdp_kernel.fused_recovery_full_kv(
+        shards, packed_tn, nd, pkg["shard_size"], T, n, first, second))
 
     keys = packed_tn[:T * n].view(T, B, H, D).permute(1, 2, 0, 3).contiguous()
     values = packed_tn[T * n:].view(T, B, H, D).permute(1, 2, 0, 3).contiguous()
-    return keys, values, {"recover_ms": start.elapsed_time(end)}
+    return keys, values, {"recover_ms": recover_ms}
 
 
 # ------------------------------ Reed-Solomon Function ---------------------------------
@@ -274,19 +230,18 @@ def forward_rs_kv(rs_kernel, keys, values, num_data_shards, num_parity_shards):
     gf_exp = torch.from_numpy(gf_exp_np).to(device=keys.device)
     gf_log = torch.from_numpy(gf_log_np).to(device=keys.device)
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    rs_kernel.pack_fp16_pair_to_u16(
-        keys.contiguous().view(-1), values.contiguous().view(-1), packed
-    )
-    data_padded[:total].copy_(packed)
-    rs_kernel.encode_rs_u16(
-        data_padded, shards, num_data_shards, num_parity_shards,
-        shard_size, gf_exp, gf_log
-    )
-    end.record()
-    end.synchronize()
+    flat_keys = keys.contiguous().view(-1)
+    flat_values = values.contiguous().view(-1)
+
+    def backup():
+        rs_kernel.pack_fp16_pair_to_u16(flat_keys, flat_values, packed)
+        data_padded[:total].copy_(packed)
+        rs_kernel.encode_rs_u16(
+            data_padded, shards, num_data_shards, num_parity_shards,
+            shard_size, gf_exp, gf_log
+        )
+
+    backup_ms = time_cuda(backup)
 
     return {
         "shards_KV": shards,
@@ -300,7 +255,7 @@ def forward_rs_kv(rs_kernel, keys, values, num_data_shards, num_parity_shards):
         "n_v": n_v,
         "gf_exp": gf_exp,
         "gf_log": gf_log,
-        "backup_ms": start.elapsed_time(end),
+        "backup_ms": backup_ms,
     }
 
 
@@ -324,25 +279,25 @@ def backwards_rs_kv(rs_kernel, pkg, missing_shards):
     for index in missing:
         shards[index].zero_()
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
     if missing_data:
         missing_data_t = torch.tensor(missing_data, dtype=torch.int32,
                                       device=shards.device)
         parity_used_t = torch.tensor(available_parity[:len(missing_data)],
                                      dtype=torch.int32, device=shards.device)
-        rs_kernel.reconstruct_rs_u16_inplace(
-            shards, pkg["shard_size"], nd, np,
-            missing_data_t, parity_used_t, pkg["gf_exp"], pkg["gf_log"]
-        )
-
-    data = shards[:nd].contiguous().view(-1)[:pkg["total_words"]]
+    data = shards[:nd].view(-1)[:pkg["total_words"]]
     keys = torch.empty(pkg["n_k"], dtype=torch.float16, device=shards.device)
     values = torch.empty(pkg["n_v"], dtype=torch.float16, device=shards.device)
-    rs_kernel.u16_to_fp16_split(data, keys, values, pkg["n_k"], pkg["n_v"])
-    end.record()
-    end.synchronize()
+
+    def recover():
+        # The kernel never reads the missing shards, so repeated calls are idempotent.
+        if missing_data:
+            rs_kernel.reconstruct_rs_u16_inplace(
+                shards, pkg["shard_size"], nd, np,
+                missing_data_t, parity_used_t, pkg["gf_exp"], pkg["gf_log"]
+            )
+        rs_kernel.u16_to_fp16_split(data, keys, values, pkg["n_k"], pkg["n_v"])
+
+    recover_ms = time_cuda(recover)
 
     shape = pkg["shape_BHTD"]
-    return keys.view(shape), values.view(shape), {"recover_ms": start.elapsed_time(end)}
+    return keys.view(shape), values.view(shape), {"recover_ms": recover_ms}

@@ -1,5 +1,6 @@
-# Copyright (c) 2026 Kenneth Zhao
-
+# MIT License
+# Copyright (c) 2026 Youpeng (Kenneth) Zhao
+#
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
@@ -61,19 +62,40 @@ def set_seed(seed: int):
     random.seed(seed)
 
 
+def time_cuda(fn, warmup=3, iters=10):
+    """Return the mean CUDA event time of fn() in ms over back-to-back calls after warm-up.
+
+    fn must be idempotent: every call has to do the same work on the same inputs.
+    """
+    for _ in range(warmup):
+        fn()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    torch.cuda.synchronize()
+    start.record()
+    for _ in range(iters):
+        fn()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) / iters
+
+
 def gbps(total_bytes: int, ms: float) -> float:
     if ms <= 0:
         return float("inf")
     return (total_bytes / 1e9) / (ms / 1e3)
 
 
-def determine_shard_size(num_bytes: int, num_data_shards: int):
-    if num_data_shards <= 0:
-        raise ValueError("num_data_shards must be positive")
-    pad = (num_data_shards - (num_bytes % num_data_shards)) % num_data_shards
-    padded_total = num_bytes + pad
-    shard_size = padded_total // num_data_shards
-    return shard_size, pad
+def determine_shard_size(num_elems: int, num_data_shards: int, multiple: int = 1):
+    """Smallest shard size, a multiple of `multiple`, whose data shards hold num_elems.
+
+    Returns (shard_size, pad), where pad is the number of zero elements appended.
+    """
+    if num_data_shards <= 0 or multiple <= 0:
+        raise ValueError("num_data_shards and multiple must be positive")
+    per_shard = -(-num_elems // num_data_shards)
+    shard_size = -(-per_shard // multiple) * multiple
+    return shard_size, num_data_shards * shard_size - num_elems
 
 
 def init_gf_tables():

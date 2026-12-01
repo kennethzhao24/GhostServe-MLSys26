@@ -1,5 +1,6 @@
-# Copyright (c) 2026 Kenneth Zhao
-
+# MIT License
+# Copyright (c) 2026 Youpeng (Kenneth) Zhao
+#
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
@@ -19,5 +20,25 @@
 # SOFTWARE.
 
 """
-    GhostServe RDP benchmark helpers.
+    Build the XOR, RDP, and RS CUDA extensions. Run through build.sh.
 """
+
+from setuptools import setup
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+
+setup(
+    name="ghostserve_ec_kernels",
+    version="0.1",
+    ext_modules=[
+        CUDAExtension(
+            name=f"{algorithm}_kernel",
+            sources=[f"{algorithm}/kernel.cu"],
+            extra_compile_args={
+                "cxx": ["-std=c++17"],
+                "nvcc": ["--expt-relaxed-constexpr", "--use_fast_math"],
+            },
+        )
+        for algorithm in ("xor", "rdp", "rs")
+    ],
+    cmdclass={"build_ext": BuildExtension},
+)

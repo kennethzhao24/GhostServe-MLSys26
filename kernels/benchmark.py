@@ -1,5 +1,6 @@
-# Copyright (c) 2026 Kenneth Zhao
-
+# MIT License
+# Copyright (c) 2026 Youpeng (Kenneth) Zhao
+#
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
@@ -23,6 +24,8 @@
 """
 
 import argparse
+import sys
+
 import torch
 
 from function import (
@@ -34,6 +37,29 @@ from function import (
     forward_xor_kv,
 )
 from utils import load_extension, set_seed, tensor_memory_size
+
+
+def check_bit_exact(args, keys, values, keys_rt, values_rt):
+    """With --check, verify that recovered K/V match the originals bit for bit.
+
+    Erasure coding is lossless, so any differing bit is a failure. Returns False
+    only when the check runs and fails.
+    """
+    if not args.check:
+        return True
+    exact = True
+    for name, original, recovered in (("keys", keys, keys_rt), ("values", values, values_rt)):
+        if original.shape != recovered.shape:
+            print(f"  {name}: shape {tuple(recovered.shape)} != {tuple(original.shape)}")
+            exact = False
+            continue
+        mismatched = int((original.view(torch.int16) != recovered.view(torch.int16)).sum())
+        if mismatched:
+            print(f"  {name}: {mismatched}/{original.numel()} elements differ")
+            exact = False
+    print(f"Bit-exact recovery: {'PASS' if exact else 'FAIL'}")
+    return exact
+
 
 def benchmark_xor(args):
     xor = load_extension("xor_kernel")
@@ -58,8 +84,7 @@ def benchmark_xor(args):
     print("=== XOR Profiling (CUDA events) ===")
     print(f"Encode: {(pkg['encode_ms']):.3f} ms   ")
     print(f"Reconstruct:   {back_prof['reconstruct_ms']:.3f} ms")
-
-    torch.cuda.synchronize()
+    return check_bit_exact(args, keys, values, keys_rt, values_rt)
 
 def benchmark_rdp(args):
     rdp = load_extension("rdp_kernel")
@@ -73,11 +98,12 @@ def benchmark_rdp(args):
     print(f"Size of each FP16 KV tensor: {tensor_memory_size(keys):.3f} GiB")
 
     pkg = forward_rdp_kv(rdp, keys, values, args.num_data_shards,
-                         args.num_parity_shards, args.star_base)
+                         args.num_parity_shards)
     keys_rt, values_rt, stats = backwards_rdp_kv(rdp, pkg, args.missing_shards)
     print("=== RDP Profiling (CUDA events) ===")
     print(f"Backup: {pkg['backup_ms']:.3f} ms")
     print(f"Recover: {stats['recover_ms']:.3f} ms")
+    return check_bit_exact(args, keys, values, keys_rt, values_rt)
 
 
 def benchmark_rs(args):
@@ -97,6 +123,7 @@ def benchmark_rs(args):
     print("=== RS Profiling (CUDA events) ===")
     print(f"Backup: {pkg['backup_ms']:.3f} ms")
     print(f"Recover: {stats['recover_ms']:.3f} ms")
+    return check_bit_exact(args, keys, values, keys_rt, values_rt)
 
 
 if __name__ == "__main__":
@@ -107,8 +134,8 @@ if __name__ == "__main__":
                         help="Defaults to 1 for XOR and 2 for RDP/RS")
     parser.add_argument("--missing_shards", type=int, nargs="*",
                         help="Missing shard indices; defaults to 0 for XOR and 0,1 for RDP/RS")
-    parser.add_argument("--star_base", type=int, default=0,
-                        help="RDP diagonal parity offset")
+    parser.add_argument("--check", action="store_true",
+                        help="Verify that recovered K/V match the originals bit for bit; exit 1 on mismatch")
     parser.add_argument("--batch",     type=int, default=1)
     parser.add_argument("--heads",     type=int, default=8)
     parser.add_argument("--seq",       type=int, default=32768)
@@ -138,4 +165,5 @@ if __name__ == "__main__":
     if args.algorithm == "rdp" and len(args.missing_shards) > 2:
         parser.error("RDP can recover at most two missing data shards")
 
-    {"xor": benchmark_xor, "rdp": benchmark_rdp, "rs": benchmark_rs}[args.algorithm](args)
+    benchmark = {"xor": benchmark_xor, "rdp": benchmark_rdp, "rs": benchmark_rs}[args.algorithm]
+    sys.exit(0 if benchmark(args) else 1)
